@@ -14,6 +14,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/anacrolix/torrent"
 )
 
 // The torrent library's HTTP tracker client turns certificate checks off
@@ -26,6 +28,17 @@ import (
 // Plain HTTP trackers pass straight through.
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// useVerifiedTrackers sends the client's tracker connections through the
+// verifying bridge. Since torrent v1.64.0 the library checks HTTPS
+// certificates itself (by the OS's roots, not the app's): it would reject
+// the bridge's throwaway certificate, and every HTTPS tracker would fail. So
+// its own check is off; the bridge's check of the real tracker is the one
+// that counts.
+func useVerifiedTrackers(cfg *torrent.ClientConfig, dial dialFunc) {
+	cfg.TrackerDialContext = verifiedTrackerDial(dial)
+	cfg.TrackerInsecureSkipVerify = true
+}
 
 // trackerRoots verifies trackers' certificates; nil means the roots built
 // into the app (roots.go in package main: Go's own checks, not the OS's).
