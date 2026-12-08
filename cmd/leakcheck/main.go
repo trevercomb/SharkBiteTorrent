@@ -868,6 +868,9 @@ func processTree(root int, rootImage string, evs []procEvent) *pidSet {
 			}
 		case !e.exit && alive[e.parent]:
 			set.pids[e.pid] = true
+			if sp := set.spans[e.parent]; len(sp) > 0 && imageName(sp[len(sp)-1].image) == "msedgewebview2.exe" {
+				set.markWebviewChild(e.pid)
+			}
 			set.spans[e.pid] = append(set.spans[e.pid], span{from: e.at, image: e.image})
 			alive[e.pid] = true
 		case !e.exit:
@@ -1001,7 +1004,7 @@ func checkBrowserArgs(s *pidSet) string {
 	defer s.mu.Unlock()
 	found := false
 	for pid, cmd := range s.cmd {
-		if !strings.Contains(strings.ToLower(s.kind[pid]), "msedgewebview2.exe") || strings.Contains(cmd, "--type=") {
+		if !strings.Contains(strings.ToLower(s.kind[pid]), "msedgewebview2.exe") || strings.Contains(cmd, "--type=") || s.webviewChild[pid] {
 			continue
 		}
 		// The file-host window ("Paste links") reaches the network, but only
@@ -1090,6 +1093,12 @@ type pidSet struct {
 	pids map[int]bool
 	kind map[int]string // e.g. "msedgewebview2.exe --type=utility --utility-sub-type=…"
 	cmd  map[int]string // full command line
+	// webviewChild: started by a WebView2 process, so one of its helpers
+	// (renderer, GPU, utility…), never a browser process. Known from the
+	// parent, because a command line read just as a process starts or
+	// exits can come back empty (WebView2 158 starts a short-lived child
+	// right away), and an empty one has no --type= to tell.
+	webviewChild map[int]bool
 	// spans: when each process with that ID was one of the watched ones
 	// (none known: any time, as for the check's own process).
 	spans map[int][]span
@@ -1160,6 +1169,9 @@ func (s *pidSet) merge(o *pidSet) {
 	if s.spans == nil {
 		s.spans = map[int][]span{}
 	}
+	for p := range o.webviewChild {
+		s.markWebviewChild(p)
+	}
 	for p := range o.pids {
 		s.pids[p] = true
 		if k := o.kind[p]; k != "" {
@@ -1171,6 +1183,15 @@ func (s *pidSet) merge(o *pidSet) {
 			s.spans[p] = o.spans[p]
 		}
 	}
+}
+
+// markWebviewChild notes that pid was started by a WebView2 process.
+// Called with s.mu held, or before s is shared.
+func (s *pidSet) markWebviewChild(pid int) {
+	if s.webviewChild == nil {
+		s.webviewChild = map[int]bool{}
+	}
+	s.webviewChild[pid] = true
 }
 
 // addChildren adds every running descendant of the watched processes.
@@ -1224,6 +1245,9 @@ func (s *pidSet) addChildren() {
 				continue // not ours any more: neither are its children
 			}
 			for _, c := range parent[p] {
+				if images[p] == "msedgewebview2.exe" {
+					s.markWebviewChild(c)
+				}
 				if !s.pids[c] {
 					s.pids[c], changed = true, true
 					s.kind[c], s.cmd[c] = kinds[c], cmds[c]

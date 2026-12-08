@@ -153,3 +153,38 @@ func TestProcessTreeEngineRoot(t *testing.T) {
 		t.Error("the check's own connections are dropped in engine mode")
 	}
 }
+
+// A WebView2 helper read with an empty command line (WebView2 158 starts a
+// short-lived child of the browser process right away; polled as it
+// started or exited, it showed no --type=) isn't taken for a browser
+// process without the app's switches, once its parent is known to be
+// WebView2. A browser process with an empty command line still fails.
+func TestCheckBrowserArgsWebviewChild(t *testing.T) {
+	quiet := "--disable-features=msSmartScreenProtection,msImplicitSignin,msEdgeOSAccountInfoSubstrate,msForceOneAuthWAM,TextPrediction,WebRtcHideLocalIpsWithMdns"
+	main := `msedgewebview2.exe --embedded-browser-webview=1 --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE localhost" --proxy-server=127.0.0.1:9 ` + quiet
+	s := &pidSet{pids: map[int]bool{1: true, 2: true}, kind: map[int]string{1: "msedgewebview2.exe", 2: "msedgewebview2.exe"}, cmd: map[int]string{1: main, 2: ""}}
+	if msg := checkBrowserArgs(s); msg == "" {
+		t.Error("a WebView2 process of unknown parent with an empty command line passed")
+	}
+	s.markWebviewChild(2)
+	if msg := checkBrowserArgs(s); msg != "" {
+		t.Errorf("WebView2's own child failed the check: %s", msg)
+	}
+}
+
+// The process log marks WebView2's children as such.
+func TestProcessTreeMarksWebviewChildren(t *testing.T) {
+	t0 := time.Date(2026, 12, 8, 18, 40, 0, 0, time.UTC)
+	const explorer, root, helper, webview, child = 10, 100, 150, 200, 300
+	set := processTree(root, "sharkbitetorrent.exe", []procEvent{
+		{at: t0, pid: helper, parent: root, image: `C:\Users\x\AppData\Local\Programs\Shark BiteTorrent\SharkBiteTorrent.exe`},
+		{at: t0.Add(time.Second), pid: webview, parent: helper, image: `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe`},
+		{at: t0.Add(2 * time.Second), pid: child, parent: webview, image: `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe`},
+	})
+	if set.webviewChild[webview] || set.webviewChild[helper] {
+		t.Error("the browser process (or the app's helper) marked as a WebView2 child")
+	}
+	if !set.webviewChild[child] {
+		t.Error("WebView2's child not marked")
+	}
+}
