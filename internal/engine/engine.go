@@ -184,7 +184,7 @@ func New(tun *tunnel.Tunnel, opts Options) (*Engine, error) {
 	cfg.LocalServiceDiscovery = nil
 	cfg.AcceptPeerConnections = opts.ForwardedPort > 0
 
-	cfg.TrackerDialContext = verifiedTrackerDial(tun.DialContext) // HTTPS trackers get real certificate checks
+	useVerifiedTrackers(cfg, tun.DialContext) // HTTPS trackers get real certificate checks
 	cfg.HTTPDialContext = tun.DialContext
 	cfg.TrackerListenPacket = func(network, addr string) (net.PacketConn, error) {
 		return tun.ListenUDP(network)
@@ -308,7 +308,7 @@ func newDirect(opts Options) (*Engine, error) {
 	cfg.DisableWebtorrent = true
 	cfg.LocalServiceDiscovery = nil // see New
 	// HTTPS trackers' certificates are checked here too (see trackertls.go).
-	cfg.TrackerDialContext = verifiedTrackerDial((&net.Dialer{Timeout: 30 * time.Second}).DialContext)
+	useVerifiedTrackers(cfg, (&net.Dialer{Timeout: 30 * time.Second}).DialContext)
 	cfg.ListenPort = 0 // a free port; UPnP maps whichever we get
 
 	cl, err := torrent.NewClient(cfg)

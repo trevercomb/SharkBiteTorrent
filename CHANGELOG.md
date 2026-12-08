@@ -11,7 +11,7 @@ What changed in each release of Shark BiteTorrent. The release notes on GitHub a
 - **Notifications** (Settings → Downloads, on by default): a system notification when a download finishes, once its malware scan is done, saying what the scan found. One whose name looks like a disguised program says to check it before opening, whatever the scan says.
 
 ### Changed
-- The torrent engine is upstream's release v1.62.0 (220 changes since the version the app used), no longer a patched copy: among them, trackers that keep failing are asked less and less often, a tracker's answer can't be made huge, and malformed data from peers or in .torrent files can no longer crash the app or use up its memory. Nothing should look different; if torrents behave oddly, please report it.
+- The torrent engine is upstream's release v1.64.0 (over 300 changes since the version the app used), no longer a patched copy: among them, trackers that keep failing are asked less and less often, a tracker's answer can't be made huge, malformed data from peers or in .torrent files can no longer crash the app or use up its memory, and peers can no longer flood it with connections or addresses to try. Nothing should look different; if torrents behave oddly, please report it.
 - Built with Wails 2.17.1, the toolkit the app's window is made with (a security fix for Linux: frames embedded in a window can no longer reach the window's connection to the app).
 
 ### Fixed
@@ -21,6 +21,7 @@ What changed in each release of Shark BiteTorrent. The release notes on GitHub a
 - After the app was killed or the computer crashed, a download could show far less progress than it had (18% instead of 50%) for a few seconds, while pieces already on the drive were checked. It now says **Checking saved data…** until they're counted again.
 - macOS: ClamAV installed with its own installer from clamav.net (in `/usr/local/clamav`) wasn't found, so finished downloads weren't scanned. [How to finish that install](docs/clamav.md).
 - A VPN connection that died while the app was open (seen with Private Internet Access after some hours: "⚠ check failed", and nothing moving) stayed dead until the app was restarted. The app now reconnects by itself after 3 failed checks in a row (about 3 minutes), and "check failed" has a **Retry** button to reconnect right away. Downloads pick up where they left off.
+- Updated the WebRTC encryption library (pion/dtls 3.1.14) for several security advisories, two of them critical. The app turns WebRTC off, so it was never exposed, but the code was in the app.
 - Built with Go 1.27.4, which fixes a crash in Go's web server code (GO-2026-6859). The app doesn't run a web server that other machines can reach, so this is precautionary.
 
 ## [0.2.42] - 2026-11-07
