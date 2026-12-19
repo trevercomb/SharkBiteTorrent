@@ -2,7 +2,7 @@
 
 What changed in each release of Shark BiteTorrent. The release notes on GitHub are taken from this file, so every release's section should say what users will notice.
 
-## [Unreleased]
+## [0.2.43] - 2026-12-19
 
 ### Added
 - **Find things in the list:** a filter box (Ctrl+F) that narrows the list by name, groups (All, Active, Done, Paused, Problems) with counts, and sorting by any column, remembered between runs.
