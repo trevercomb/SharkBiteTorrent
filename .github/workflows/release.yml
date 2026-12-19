@@ -49,7 +49,9 @@ jobs:
         run: |
           curl -sSfL -o nsis.zip "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip"
           echo "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8  nsis.zip" | sha256sum -c -
-          unzip -q nsis.zip -d "$RUNNER_TEMP"
+          # Windows' own tar, which reads zip files: the runner image dropped
+          # unzip in December 2026, and Git's tar can't read them.
+          "$SYSTEMROOT/System32/tar.exe" -xf nsis.zip -C "$RUNNER_TEMP"
       - name: Build
         shell: bash
         run: |
