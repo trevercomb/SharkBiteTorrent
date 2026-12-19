@@ -5,14 +5,10 @@
 # An advisory goes on the list only when it can't affect the app and has no
 # fixed version yet. Give the reason, and remove it once a fix ships
 # (Dependabot opens that update).
-#
-# GHSA-fc5q-39xc-vjpf picomatch ReDoS (all versions <= 4.0.7, no fix as of
-#   2026-11-17). Only build tools use picomatch (vite, svelte-check), on the
-#   project's own glob patterns; nothing of it is in the built frontend, and
-#   `npm audit --omit=dev` finds nothing.
+# None at the moment.
 set -euo pipefail
 
-IGNORED="GHSA-fc5q-39xc-vjpf"
+IGNORED=""
 
 trap 'rm -f npm-audit.json' EXIT
 npm audit --json > npm-audit.json || true

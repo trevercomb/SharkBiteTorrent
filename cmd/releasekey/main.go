@@ -167,11 +167,19 @@ func writePub(k minisign.PrivateKey) error {
 	return os.WriteFile(pubKeyFile, append(bytes.TrimSpace(text), '\n'), 0o644)
 }
 
+// newKey makes an Ed25519 key. Not minisign.GenerateKey: since minisign 0.4 it
+// makes SLH-DSA keys, whose signatures installed versions of the app can't
+// check, so they'd refuse every update signed with one.
+func newKey() (minisign.PrivateKey, error) {
+	_, priv, err := minisign.GenerateEdDSAKey(rand.Reader)
+	return priv, err
+}
+
 func initKey() error {
 	if _, err := os.Stat(keyPath()); err == nil {
 		return fmt.Errorf("a key already exists at %s; refusing to replace it", keyPath())
 	}
-	_, priv, err := minisign.GenerateKey(rand.Reader)
+	priv, err := newKey()
 	if err != nil {
 		return err
 	}
