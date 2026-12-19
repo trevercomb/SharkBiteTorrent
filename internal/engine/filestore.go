@@ -316,6 +316,9 @@ func (s *fileStore) OpenTorrent(_ context.Context, info *metainfo.Info, ih metai
 		ft.lengths = append(ft.lengths, fi.Length)
 	}
 	ft.freed = sync.NewCond(&ft.mu)
+	ft.flushed = sync.NewCond(&ft.mu)
+	ft.flushing, ft.flushFailed = map[int][]*pieceBuf{}, map[int]bool{}
+	ft.write = (*os.File).WriteAt
 	s.mu.Lock()
 	s.ft = ft
 	s.mu.Unlock()
@@ -379,6 +382,16 @@ type fileTorrent struct {
 	pending, syncing map[int]bool
 	syncTimer        *time.Timer
 	syncMu           sync.Mutex
+	// flushing: buffers pushed out of memory and not yet written, oldest
+	// first, by piece index (see WriteAt). They're read from memory until
+	// then, and MarkComplete waits for them. flushed is signalled as each is
+	// done. flushFailed: pieces with one that couldn't be written; they
+	// aren't complete, even if their check passed (from memory, meanwhile).
+	flushing    map[int][]*pieceBuf
+	flushed     *sync.Cond
+	flushFailed map[int]bool
+	// write writes to an open file: (*os.File).WriteAt, but for tests.
+	write func(f *os.File, b []byte, off int64) (int, error)
 	// How fast the drive takes data (see bufferCap): bytes written, and the
 	// time spent writing and syncing them, since the last estimate; drain is
 	// the estimate in bytes a second (0 until there's one).
@@ -443,6 +456,9 @@ type pieceBuf struct {
 	data []byte
 	have []bool
 	seq  uint64
+	// dropped: pushed out of memory, then its piece failed its check
+	// (MarkNotComplete). Guarded by fileTorrent.mu.
+	dropped bool
 }
 
 // handlesPerFile is how many handles a file may have open at once. On
@@ -717,6 +733,9 @@ func (t *fileTorrent) close() error {
 	t.closed = true
 	bufs := t.bufs
 	t.bufs, t.buffered = map[int]*pieceBuf{}, 0 // unfinished pieces are re-downloaded later
+	for idx := range t.flushing {
+		delete(bufs, idx) // older data for it is still being written, and could land last
+	}
 	t.mu.Unlock()
 	t.store.mu.Lock()
 	removed := t.store.removed
@@ -859,7 +878,7 @@ func (t *fileTorrent) writeFinished(bufs map[int]*pieceBuf, deadline time.Time) 
 		buf := bufs[idx]
 		piece := t.info.Piece(idx)
 		want := piece.V1Hash()
-		if !want.Ok || int64(len(buf.data)) < piece.Length() || !covered(buf, 0, int(piece.Length())) {
+		if !want.Ok || int64(len(buf.data)) < piece.Length() || !covered(0, int(piece.Length()), buf) {
 			continue
 		}
 		data := buf.data[:piece.Length()]
@@ -946,11 +965,22 @@ func (p *filePiece) diskIO(b []byte, off int64, create bool,
 // buffer (so hashing sees the blocks that haven't been written out yet).
 func (p *filePiece) ReadAt(b []byte, off int64) (int, error) {
 	p.t.mu.Lock()
-	buf := p.t.bufs[p.p.Index()]
-	if buf != nil && covered(buf, off, len(b)) {
-		n := copy(b, buf.data[off:])
+	// In memory, oldest first: what's being written out, then the buffer.
+	var mem []*pieceBuf
+	for _, f := range p.t.flushing[p.p.Index()] {
+		if !f.dropped {
+			mem = append(mem, f)
+		}
+	}
+	if buf := p.t.bufs[p.p.Index()]; buf != nil {
+		mem = append(mem, buf)
+	}
+	if covered(off, len(b), mem...) {
+		for _, m := range mem {
+			overlay(m, b, off)
+		}
 		p.t.mu.Unlock()
-		return n, nil
+		return int(min(int64(len(b)), p.p.Length()-off)), nil
 	}
 	p.t.mu.Unlock()
 
@@ -963,10 +993,12 @@ func (p *filePiece) ReadAt(b []byte, off int64) (int, error) {
 		p.t.readFailed[p.p.Index()] = true
 		p.t.mu.Unlock()
 	}
-	if buf != nil {
+	if len(mem) > 0 {
+		// Also if they've been written since: that may have been after the
+		// read above.
 		p.t.mu.Lock()
-		if cur := p.t.bufs[p.p.Index()]; cur == buf {
-			overlay(buf, b, off)
+		for _, m := range mem {
+			overlay(m, b, off)
 		}
 		p.t.mu.Unlock()
 	}
@@ -1009,6 +1041,8 @@ func (p *filePiece) WriteAt(b []byte, off int64) (int, error) {
 			delete(p.t.bufs, ei)
 			p.t.buffered -= int64(len(eb.data))
 			evict = append(evict, evicted{ei, eb})
+			p.t.flushing[ei] = append(p.t.flushing[ei], eb)
+			p.t.inUse++ // close and waitReleased wait for it
 		}
 	}
 	copy(buf.data[off:], b)
@@ -1026,12 +1060,41 @@ func (p *filePiece) WriteAt(b []byte, off int64) (int, error) {
 		// download (a Mac's, ~7 MB/s against 20) hundreds of pieces waited
 		// like this, and a restart lost them all. Unknown before the write,
 		// so an interrupted write is caught by that check too.
-		if covered(evict, 0, len(evict.data)) {
+		if covered(0, len(evict.data), evict) {
 			p.t.pc.Set(metainfo.PieceKey{InfoHash: p.t.ih, Index: evictIdx}, g.None[bool]())
 		}
-		p.flushAt(evictIdx, evict)
+		p.t.flushEvicted(evictIdx, evict)
 	}
 	return len(b), nil
+}
+
+// flushEvicted writes out a buffer WriteAt pushed out of memory and takes it
+// off t.flushing.
+func (t *fileTorrent) flushEvicted(idx int, buf *pieceBuf) {
+	// One at a time for a piece, in order: after a failed check its new data
+	// mustn't be overwritten by older data arriving late. (Buffers only wait
+	// for ones pushed out before them, so this can't deadlock.)
+	t.mu.Lock()
+	for t.flushing[idx][0] != buf {
+		t.flushed.Wait()
+	}
+	dropped := buf.dropped
+	t.mu.Unlock()
+	var err error
+	if !dropped {
+		err = (&filePiece{t: t, p: t.info.Piece(idx)}).flushAt(idx, buf)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err != nil && !buf.dropped {
+		t.flushFailed[idx] = true // see MarkComplete
+	}
+	if t.flushing[idx] = t.flushing[idx][1:]; len(t.flushing[idx]) == 0 {
+		delete(t.flushing, idx)
+	}
+	t.flushed.Broadcast()
+	t.inUse--
+	t.freed.Broadcast()
 }
 
 func (t *fileTorrent) oldestOtherThan(skip int) (int, *pieceBuf) {
@@ -1067,7 +1130,7 @@ func (p *filePiece) flushAt(idx int, buf *pieceBuf) error {
 		}
 		lo := int64(i) * blockSize
 		hi := min(int64(j)*blockSize, int64(len(buf.data)))
-		n, err := piece.diskIO(buf.data[lo:hi], lo, true, (*os.File).WriteAt)
+		n, err := piece.diskIO(buf.data[lo:hi], lo, true, p.t.write)
 		written += int64(n)
 		if err != nil {
 			errs = append(errs, err)
@@ -1206,12 +1269,23 @@ func (p *filePiece) MarkComplete() error {
 		p.t.freed.Broadcast()
 		p.t.mu.Unlock()
 	}()
+	// Data pushed out of memory has to be written first (the piece's check can
+	// pass from memory meanwhile), and it must have worked.
+	for len(p.t.flushing[idx]) > 0 {
+		p.t.flushed.Wait()
+	}
 	buf := p.t.bufs[idx]
 	if buf != nil {
 		delete(p.t.bufs, idx)
 		p.t.buffered -= int64(len(buf.data))
 	}
+	lost := p.t.flushFailed[idx] && (buf == nil || !covered(0, len(buf.data), buf))
+	delete(p.t.flushFailed, idx)
 	p.t.mu.Unlock()
+	if lost {
+		p.t.store.markFailed(idx)
+		return errors.New("part of the piece couldn't be written")
+	}
 	if buf != nil {
 		if err := p.flushAt(idx, buf); err != nil {
 			p.t.store.markFailed(idx)
@@ -1260,6 +1334,7 @@ func recordComplete(pc storage.PieceCompletion, keys ...metainfo.PieceKey) error
 func (p *filePiece) MarkNotComplete() error {
 	idx := p.p.Index()
 	p.t.mu.Lock()
+	delete(p.t.flushFailed, idx) // it's downloaded again either way
 	if p.t.readFailed[idx] {
 		// Its check failed because the data couldn't be read (the drive
 		// refused access, say, right after the app was killed: a NAS keeps
@@ -1281,6 +1356,9 @@ func (p *filePiece) MarkNotComplete() error {
 	if buf := p.t.bufs[idx]; buf != nil {
 		delete(p.t.bufs, idx) // failed the hash check: discard
 		p.t.buffered -= int64(len(buf.data))
+	}
+	for _, f := range p.t.flushing[idx] {
+		f.dropped = true
 	}
 	p.t.mu.Unlock()
 	// A check that failed because the drive is away read nothing: a piece
@@ -1331,9 +1409,10 @@ func (p *filePiece) Completion() storage.Completion {
 	return c
 }
 
-func covered(buf *pieceBuf, off int64, n int) bool {
+// covered reports whether bufs, together, have all blocks of [off, off+n).
+func covered(off int64, n int, bufs ...*pieceBuf) bool {
 	for i := off / blockSize; i*blockSize < off+int64(n); i++ {
-		if int(i) >= len(buf.have) || !buf.have[i] {
+		if !slices.ContainsFunc(bufs, func(b *pieceBuf) bool { return int(i) < len(b.have) && b.have[i] }) {
 			return false
 		}
 	}

@@ -3,11 +3,14 @@ package engine
 import (
 	"bytes"
 	"crypto/sha1"
+	"errors"
 	g "github.com/anacrolix/generics"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,6 +342,146 @@ func TestEvictedWholePieceUnknown(t *testing.T) {
 	}
 	if c := get(3); !c.Ok || c.Complete {
 		t.Errorf("buffered piece 3 recorded %+v, want incomplete", c)
+	}
+}
+
+// evictTorrent opens a torrent of n two-block pieces that keeps two in
+// memory, and returns a func that writes a piece, block by block. write
+// stands in for writing to the drive.
+func evictTorrent(t *testing.T, ih metainfo.Hash, n int, write func(f *os.File, b []byte, off int64) (int, error)) (*fileStore, storage.TorrentImpl, *metainfo.Info, storage.PieceCompletion, func(i int)) {
+	t.Helper()
+	const plen = 2 * blockSize
+	oldMax, oldSync := maxBuffered, syncEvery
+	maxBuffered, syncEvery = 2*plen, time.Hour // batches only when the test says so
+	t.Cleanup(func() { maxBuffered, syncEvery = oldMax, oldSync })
+	pc, err := storage.NewBoltPieceCompletion(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	var sums []byte
+	for i := range n {
+		sum := sha1.Sum(evictPiece(i))
+		sums = append(sums, sum[:]...)
+	}
+	info := &metainfo.Info{Name: "f.bin", PieceLength: plen, Length: int64(plen * n), Pieces: sums}
+	st := newFileStore(t.TempDir(), pc, "", false)
+	impl, err := st.OpenTorrent(t.Context(), info, ih)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { impl.Close() })
+	st.ft.write = write
+	return st, impl, info, pc, func(i int) {
+		data := evictPiece(i)
+		for off := 0; off < plen; off += blockSize {
+			if _, err := impl.Piece(info.Piece(i)).WriteAt(data[off:off+blockSize], int64(off)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+}
+
+func evictPiece(i int) []byte { return bytes.Repeat([]byte{byte('a' + i)}, 2*blockSize) }
+
+// A piece pushed out of memory while the drive is slow: until it's written,
+// it can still be read (the library's check, peers), and completing it waits
+// for the write instead of recording data that isn't there yet.
+func TestCompleteWaitsForEviction(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		started, release := make(chan struct{}, 1), make(chan struct{})
+		ih := hashN(21)
+		st, impl, info, pc, write := evictTorrent(t, ih, 3, func(f *os.File, b []byte, off int64) (int, error) {
+			if off == 0 {
+				started <- struct{}{}
+				<-release
+			}
+			return f.WriteAt(b, off)
+		})
+		path := st.ft.paths[0]
+		write(0)
+		write(1)
+		written := make(chan struct{})
+		go func() { write(2); close(written) }() // pushes piece 0 out
+		<-started
+
+		got := make([]byte, 2*blockSize)
+		if n, err := impl.Piece(info.Piece(0)).ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, evictPiece(0)) {
+			t.Errorf("reading a piece being written out: %d bytes, %v", n, err)
+		}
+		completed := make(chan error, 1)
+		go func() { completed <- impl.Piece(info.Piece(0)).MarkComplete() }()
+		select {
+		case err := <-completed:
+			t.Errorf("completed (%v) before its data was written", err)
+			completed <- err
+		case <-time.After(50 * time.Millisecond):
+		}
+		closed := make(chan struct{})
+		if closing {
+			go func() { impl.Close(); close(closed) }()
+			time.Sleep(20 * time.Millisecond)
+		}
+		close(release)
+		if err := <-completed; err != nil {
+			t.Errorf("MarkComplete: %v", err)
+		}
+		<-written
+		if closing {
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("close is stuck")
+			}
+		} else {
+			syncNow(st)
+		}
+		if c, _ := pc.Get(metainfo.PieceKey{InfoHash: ih, Index: 0}); !c.Ok || !c.Complete {
+			t.Errorf("closing %v: not recorded once written: %+v", closing, c)
+		}
+		if b, _ := os.ReadFile(path); !bytes.HasPrefix(b, evictPiece(0)) {
+			t.Errorf("closing %v: the data isn't on the drive", closing)
+		}
+	}
+}
+
+// A piece whose early write failed isn't recorded as finished, even though
+// its check passed from memory; downloaded again, it completes.
+func TestFailedEvictionNotComplete(t *testing.T) {
+	var failed atomic.Bool
+	ih := hashN(22)
+	st, impl, info, pc, write := evictTorrent(t, ih, 3, func(f *os.File, b []byte, off int64) (int, error) {
+		if off == 0 && !failed.Swap(true) {
+			return 0, errors.New("no space left on the drive")
+		}
+		return f.WriteAt(b, off)
+	})
+	var again []int
+	st.mu.Lock()
+	st.onMarkFailed = func(i int) { again = append(again, i) }
+	st.mu.Unlock()
+	write(0)
+	write(1)
+	write(2) // pushes piece 0 out, which fails
+	p := impl.Piece(info.Piece(0))
+	if err := p.MarkComplete(); err == nil {
+		t.Error("completed, though its data was never written")
+	}
+	if !slices.Equal(again, []int{0}) {
+		t.Errorf("pieces to check again: %v, want [0]", again)
+	}
+	syncNow(st)
+	if c, _ := pc.Get(metainfo.PieceKey{InfoHash: ih, Index: 0}); c.Ok && c.Complete {
+		t.Error("recorded, though its data was never written")
+	}
+	p.MarkNotComplete() // the check that follows fails
+	write(0)
+	if err := p.MarkComplete(); err != nil {
+		t.Errorf("downloaded again: %v", err)
+	}
+	syncNow(st)
+	if c, _ := pc.Get(metainfo.PieceKey{InfoHash: ih, Index: 0}); !c.Ok || !c.Complete {
+		t.Errorf("downloaded again, recorded %+v", c)
 	}
 }
 

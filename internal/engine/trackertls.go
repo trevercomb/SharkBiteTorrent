@@ -38,6 +38,7 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 func useVerifiedTrackers(cfg *torrent.ClientConfig, dial dialFunc) {
 	cfg.TrackerDialContext = verifiedTrackerDial(dial)
 	cfg.TrackerInsecureSkipVerify = true
+	cfg.HTTPProxy = nil // nor through a proxy from the environment, should that ever be the library's default
 }
 
 // trackerRoots verifies trackers' certificates; nil means the roots built

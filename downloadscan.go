@@ -77,7 +77,7 @@ func (a *App) checkDownload(ctx context.Context, m *ddl.Manager, s ddl.Spec) {
 		// Gone already: removed, or quarantined by the antivirus the moment
 		// it was written.
 		meta.Gone = true
-		rec.Error = "the file is gone (your antivirus may have quarantined it)"
+		rec.Error = errFileGone
 	} else {
 		scan.MarkDownloaded(p)
 		a.mu.Lock()
@@ -85,9 +85,9 @@ func (a *App) checkDownload(ctx context.Context, m *ddl.Manager, s ddl.Spec) {
 		a.mu.Unlock()
 		switch {
 		case !enabled:
-			rec.Error = "scanning is turned off in Settings"
+			rec.Error = errScanOff
 		case !available:
-			rec.Error = name + " isn't installed"
+			rec.Error = errNoScanner(name)
 		default:
 			// Removing the download stops its scan (see stopDownloadScan):
 			// the antivirus holds the file while scanning, so deleting it
@@ -143,7 +143,7 @@ func (a *App) downloadStatus(st ddl.Status, spec ddl.Spec) DownloadStatus {
 		ds.Scan, ds.Threats = "threat", rec.Threats
 	case rec.Error != "" && !rec.Clean:
 		ds.Scan = "error"
-		if rec.Error == "scanning is turned off in Settings" || rec.Error == rec.Engine+" isn't installed" {
+		if rec.notScanned() {
 			ds.Scan = "off"
 		}
 	case rec.Clean:

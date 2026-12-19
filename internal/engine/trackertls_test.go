@@ -111,7 +111,11 @@ func TestTrackerTLSThroughLibrary(t *testing.T) {
 	}
 	var d net.Dialer
 	cfg := torrent.NewDefaultClientConfig()
+	cfg.HTTPProxy = http.ProxyFromEnvironment
 	useVerifiedTrackers(cfg, d.DialContext)
+	if cfg.HTTPProxy != nil {
+		t.Error("trackers could be reached through a proxy from the environment")
+	}
 	if err := announce(t, cfg, ok.URL); err != nil {
 		t.Fatalf("trusted tracker: %v", err)
 	}

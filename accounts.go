@@ -129,7 +129,7 @@ func (a *App) noteRateLimit(provider string, err error) error {
 			a.settings.AccountProvider == provider && !a.shuttingDown
 		a.mu.Unlock()
 		if retry {
-			a.Reconnect()
+			a.reconnect()
 		}
 	})
 	return &rateLimitError{providerName(provider), a.limitUntil}
