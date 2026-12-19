@@ -253,6 +253,12 @@ func hideURL(err error) error {
 	return &url.Error{Op: ue.Op, URL: short, Err: ue.Err}
 }
 
+// SignInError means connecting needs the user: the provider refused the
+// sign-in, or there's nothing to connect with. Trying again won't help.
+type SignInError string
+
+func (e SignInError) Error() string { return string(e) }
+
 // RateLimitError means the provider turned a request away because of too
 // many recent ones (HTTP 429). RetryAfter is how long it asked us to wait,
 // or 0 if it didn't say.

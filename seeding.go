@@ -60,6 +60,12 @@ func (a *App) updateTotals(list []engine.Status, dt time.Duration, final bool) [
 			continue
 		}
 		s.SeedMillis += dt.Milliseconds()
+		// Not before its files have been checked (scanning.go): stopped first,
+		// it would never be scanned for malware, or announced. Nor while
+		// they're being read.
+		if !s.checked(t.Done) || a.work[t.Hash] != nil {
+			continue
+		}
 		// Once reached, it isn't stopped again: resuming it means keep seeding.
 		if !s.SeedLimitHit && seedLimitReached(a.settings, ratioOf(s.Uploaded, s.Downloaded, t.Size), s.SeedMillis) {
 			s.SeedLimitHit = true

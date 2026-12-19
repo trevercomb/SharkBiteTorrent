@@ -55,6 +55,7 @@ type App struct {
 	limitUntil    time.Time
 	limitStrikes  int
 	limitTimer    *time.Timer
+	lost          lostVpn   // a VPN connection to get back (reconnect.go); guarded by mu
 	stopOnce      sync.Once // stopAll
 	// installing: an update is being installed (InstallUpdate); a second
 	// one at the same time (a double click) is refused.
@@ -501,7 +502,7 @@ func (a *App) prepareConn(set Settings) (*preparedConn, error) {
 		prov, ok := vpnprov.Get(set.AccountProvider)
 		acc := a.account(set.AccountProvider)
 		if !ok || acc == nil {
-			return nil, errors.New("not signed in to a VPN account; open Settings to sign in")
+			return nil, vpnprov.SignInError("not signed in to a VPN account; open Settings to sign in")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
@@ -608,6 +609,7 @@ func (a *App) connectPrepared(prep *preparedConn) {
 	a.vpn = VpnStatus{State: "connecting", Provider: set.VpnProvider, Name: name}
 	a.mu.Unlock()
 	fail := func(err error) {
+		a.noteFailure(err)
 		a.setVpn(VpnStatus{State: "error", Provider: set.VpnProvider, Name: name, Error: err.Error()})
 	}
 
@@ -630,7 +632,7 @@ func (a *App) connectPrepared(prep *preparedConn) {
 	case "custom":
 		data, err := secret.ReadFile(a.customConfPath())
 		if err != nil {
-			fail(errors.New("no WireGuard config imported; open Settings to import one"))
+			fail(vpnprov.SignInError("no WireGuard config imported; open Settings to import one"))
 			return
 		}
 		if cfg, err = tunnel.ParseWGQuick(string(data)); err != nil {
@@ -652,10 +654,13 @@ func (a *App) connectPrepared(prep *preparedConn) {
 	}
 
 	tun, tr, err := startTunnel(cfg, set.VpnProvider, realIP)
-	if err != nil && set.VpnProvider != "account" && set.VpnProvider != "custom" {
+	if err != nil && set.VpnProvider != "account" && set.VpnProvider != "custom" && a.mayRegisterWarp() {
 		// Cloudflare may have dropped the saved WARP device (rotated endpoint,
 		// pruned inactive account). If a fresh registration works, use it.
 		if acc, rerr := warp.Reregister(a.warpPath()); rerr == nil {
+			a.mu.Lock()
+			a.lost.registered = a.lost.lost // the one allowed while it's lost
+			a.mu.Unlock()
 			runtime.LogWarningf(a.ctx, "%s", engine.Redact(fmt.Sprintf("WARP: saved device failed (%v); registered a new one", err)))
 			tun, tr, err = startTunnel(warpConfig(acc), set.VpnProvider, realIP)
 		}
@@ -834,9 +839,11 @@ func (a *App) keepPortForward(ctx context.Context, keep func(context.Context) er
 			return
 		}
 		if errors.Is(err, vpnprov.ErrRenew) {
-			// The port's signature is about to expire; only a fresh connection gets a new one.
-			a.Reconnect()
-			return
+			// The port's signature is about to expire; only a fresh connection
+			// gets a new one. That ends ctx; if it couldn't be prepared, this
+			// connection stays, and it's tried again next time.
+			a.reconnectLost()
+			continue
 		}
 		a.mu.Lock()
 		if err != nil {
@@ -876,7 +883,7 @@ func (a *App) disconnect() {
 // can forget our key (PIA, after hours of use: every check timed out until
 // the app was restarted), and only a new connection helps then.
 func (a *App) monitor(ctx context.Context, tun *tunnel.Tunnel) {
-	a.watchTunnel(ctx, time.Minute, tun.CheckTrace, a.Reconnect)
+	a.watchTunnel(ctx, time.Minute, tun.CheckTrace, a.reconnectLost)
 }
 
 // failedChecksBeforeReconnect: one failed check can be a blip; this many in
@@ -909,8 +916,10 @@ func (a *App) watchTunnel(ctx context.Context, every time.Duration, check func(c
 		}
 		a.mu.Unlock()
 		if failed >= failedChecksBeforeReconnect {
-			reconnect() // ends this monitor; the new connection starts its own
-			return
+			// Ends ctx, and the new connection starts its own monitor. Unless
+			// the tunnel came back meanwhile and is kept: then this one goes on.
+			reconnect()
+			failed = 0
 		}
 	}
 }
@@ -932,9 +941,10 @@ func (a *App) GetVpnStatus() VpnStatus {
 	return a.vpn
 }
 
-// Reconnect tears down the VPN and engine and starts them again with the
-// current settings. Torrents resume where they left off.
-func (a *App) Reconnect() {
+// reconnect tears down the VPN and engine and starts them again with the
+// current settings. Torrents resume where they left off. Called through
+// Reconnect, reconnectLost or reconnectChanged (reconnect.go).
+func (a *App) reconnect() {
 	gen := a.reconnectGen.Add(1)
 	go func() {
 		a.connMu.Lock()
@@ -986,6 +996,7 @@ func (a *App) Reconnect() {
 		}
 		a.disconnect()
 		a.connectPrepared(prep)
+		a.retryLost(a.reconnect)
 	}()
 }
 
@@ -1638,7 +1649,7 @@ func (a *App) SaveSettings(s Settings) error {
 		(s.VpnProvider == "custom" && old.ForwardedPort != s.ForwardedPort) ||
 		(s.VpnProvider == "account" && (old.AccountProvider != s.AccountProvider || old.AccountRegion != s.AccountRegion))
 	if vpnChanged {
-		a.Reconnect()
+		a.reconnectChanged()
 	}
 	return nil
 }
@@ -1708,7 +1719,7 @@ func (a *App) ImportWireGuardConfig() (string, error) {
 	active := a.settings.VpnProvider == "custom"
 	a.mu.Unlock()
 	if active {
-		a.Reconnect()
+		a.reconnectChanged()
 	}
 	return cfg.Endpoint, nil
 }

@@ -27,7 +27,7 @@ func TestRatioOf(t *testing.T) {
 func TestUpdateTotals(t *testing.T) {
 	a := &App{configDir: t.TempDir(), settings: Settings{SeedRatio: 2}}
 	a.saved = []savedTorrent{
-		{Hash: "a", Uploaded: 500, Downloaded: 1000}, // from an earlier session
+		{Hash: "a", Uploaded: 500, Downloaded: 1000, Scan: &scanRecord{}}, // from an earlier session
 		{Hash: "b"},
 	}
 	list := []engine.Status{
@@ -73,5 +73,32 @@ func TestUpdateTotals(t *testing.T) {
 	b.loadSaved()
 	if len(b.saved) != 2 || b.saved[0].Uploaded != 3000 || !b.saved[0].SeedLimitHit {
 		t.Errorf("reloaded %+v", b.saved)
+	}
+}
+
+// A torrent that finishes already past the limit (it uploaded a lot while
+// downloading) is stopped only once its files have been checked: stopped
+// first, it would never be scanned for malware, nor announced.
+func TestSeedLimitWaitsForChecks(t *testing.T) {
+	a := &App{configDir: t.TempDir(), settings: Settings{SeedRatio: 1, SeedAction: seedRemove}}
+	a.saved = []savedTorrent{{Hash: "a"}}
+	list := []engine.Status{{Hash: "a", State: "seeding", Size: 1000, Done: 1000, Uploaded: 5000, Downloaded: 1000}}
+	due := func() []string { return a.updateTotals(list, 10*time.Second, false) }
+	if d := due(); len(d) != 0 {
+		t.Fatalf("stopped before its files were checked: %v", d)
+	}
+	_, done := a.workCtx(t.Context(), "a") // being checked: the result is saved just before the end
+	a.saved[0].Scan = &scanRecord{Error: "scanning is turned off in Settings", Done: 1000}
+	if d := due(); len(d) != 0 {
+		t.Fatalf("stopped while its files were being read: %v", d)
+	}
+	done()
+	list[0].Done = 1500 // more files ticked, and finished: checked again first
+	if d := due(); len(d) != 0 {
+		t.Fatalf("stopped before its new files were checked: %v", d)
+	}
+	a.saved[0].Scan.Done = 1500
+	if d := due(); !slices.Equal(d, []string{"a"}) { // also with scanning off
+		t.Errorf("checked: stopped %v, want it", d)
 	}
 }

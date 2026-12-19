@@ -38,6 +38,8 @@ func finishedMessage(name string, rec *scanRecord, disguised bool) (title, body 
 	switch {
 	case len(rec.Threats) > 0:
 		return "⚠ Threat found", fmt.Sprintf("%s found a threat in “%s”. Don't open its files.", rec.Engine, name)
+	case rec.Error == errFileGone:
+		return "⚠ Downloaded file is gone", fmt.Sprintf("“%s” finished, but its file is gone. Your antivirus may have quarantined it.", name)
 	case disguised:
 		return "⚠ Check before opening", fmt.Sprintf("“%s” finished, but it looks like a disguised program. Check its warning in the app before opening it.", name)
 	case rec.SFV != nil && len(rec.SFV.Bad) > 0:
@@ -46,6 +48,8 @@ func finishedMessage(name string, rec *scanRecord, disguised bool) (title, body 
 		return "Download finished", fmt.Sprintf("“%s” is ready. Some files were too large for %s to scan.", name, rec.Engine)
 	case rec.Clean:
 		return "Download finished", fmt.Sprintf("“%s” is ready. %s found no threats.", name, rec.Engine)
+	case !rec.notScanned(): // the scan failed: never "ready"
+		return "⚠ Download not scanned", fmt.Sprintf("%s couldn't check “%s” for malware. Be careful opening it.", rec.Engine, name)
 	}
 	return "Download finished", fmt.Sprintf("“%s” is ready.", name)
 }

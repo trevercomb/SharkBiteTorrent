@@ -150,7 +150,7 @@ We checked this with the OS's own socket list: while downloading, the app's **on
 
 All platforms need:
 
-- **Go 1.26+**: <https://go.dev/dl/>
+- **Go 1.27+**: <https://go.dev/dl/>
 - **Node.js 22+** (with npm): <https://nodejs.org/>
 - **Wails CLI v2.17**:
   ```sh

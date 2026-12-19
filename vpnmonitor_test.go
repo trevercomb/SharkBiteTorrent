@@ -24,10 +24,12 @@ func TestWatchTunnelReconnectsDeadTunnel(t *testing.T) {
 		return &tunnel.Trace{IP: "203.0.113.7"}, nil
 	}
 	a := &App{vpn: VpnStatus{State: "connected"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	reconnected := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
-		a.watchTunnel(context.Background(), time.Millisecond, check, func() { close(reconnected) })
+		a.watchTunnel(ctx, time.Millisecond, check, func() { close(reconnected); cancel() }) // as disconnect does
 		close(done)
 	}()
 	select {
@@ -45,6 +47,23 @@ func TestWatchTunnelReconnectsDeadTunnel(t *testing.T) {
 	}
 	if a.vpn.Error == "" {
 		t.Fatal("the failure isn't shown")
+	}
+}
+
+// A reconnect can leave the tunnel up (it came back while the next one was
+// being prepared): it's still watched then, and reconnected when it dies
+// again.
+func TestWatchTunnelGoesOnIfKept(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reconnects := 0
+	(&App{}).watchTunnel(ctx, time.Millisecond, func(context.Context) (*tunnel.Trace, error) { return nil, errDead }, func() {
+		if reconnects++; reconnects == 2 {
+			cancel()
+		}
+	})
+	if reconnects != 2 {
+		t.Errorf("%d reconnects, want 2", reconnects)
 	}
 }
 

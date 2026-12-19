@@ -38,6 +38,26 @@ type scanRecord struct {
 	SFV *engine.SFVStatus `json:"sfv,omitempty"`
 }
 
+// checked: its files were checked when it had finished with done bytes (a
+// scan that was off, unavailable or failed counts: there's a record).
+func (s *savedTorrent) checked(done int64) bool {
+	return s.Scan != nil && done <= s.Scan.Done
+}
+
+// Errors that aren't a failed scan. They're saved with the record, and
+// compared as text (notScanned, downloadStatus).
+const (
+	errScanOff  = "scanning is turned off in Settings"
+	errFileGone = "the file is gone (your antivirus may have quarantined it)"
+)
+
+func errNoScanner(name string) string { return name + " isn't installed" }
+
+// notScanned: there was nothing to scan with, or the user turned it off.
+func (r *scanRecord) notScanned() bool {
+	return r.Error == errScanOff || r.Error == errNoScanner(r.Engine)
+}
+
 // scanLoop looks for newly finished torrents and checks them, one at a time,
 // until ctx ends (the VPN disconnects or the app quits).
 func (a *App) scanLoop(ctx context.Context) {
@@ -65,7 +85,7 @@ func (a *App) scanLoop(ctx context.Context) {
 			s := a.savedFor(t.Hash)
 			busy := a.scanning[t.Hash]
 			a.mu.Unlock()
-			if s == nil || busy || s.Scan != nil && t.Done <= s.Scan.Done {
+			if s == nil || busy || s.checked(t.Done) {
 				continue
 			}
 			wctx, done := a.workCtx(ctx, t.Hash)
@@ -110,9 +130,9 @@ func (a *App) checkFinished(ctx context.Context, eng *engine.Engine, t engine.St
 	rec := &scanRecord{Engine: name, At: time.Now().Unix(), Done: t.Done}
 	switch {
 	case !enabled:
-		rec.Error = "scanning is turned off in Settings"
+		rec.Error = errScanOff
 	case !available:
-		rec.Error = name + " isn't installed"
+		rec.Error = errNoScanner(name)
 	default:
 		if !a.runScan(ctx, t.Hash, p, false, rec) {
 			return // app quitting or VPN reconnecting: try again next time

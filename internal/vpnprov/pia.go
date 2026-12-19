@@ -66,7 +66,7 @@ func (pia) token(ctx context.Context, user, pass string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized {
-		return "", errors.New("PIA: wrong username or password")
+		return "", SignInError("PIA: wrong username or password")
 	}
 	var r struct {
 		Token string `json:"token"`
