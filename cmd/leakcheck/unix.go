@@ -53,8 +53,11 @@ type policy struct {
 	remoteTailscale bool
 	servers         map[string]bool // the user's Prowlarr/Jackett, ip:port
 	listen          map[int]bool    // the app's own local listeners (search proxy)
-	nameservers     map[string]bool // the system's, whose queries the check recorded
-	lookups         map[string][]string
+	// tailscalePort is where Tailscale's own service listens on this computer
+	// for its command-line tool (macOS; 0 if unknown or elsewhere).
+	tailscalePort int
+	nameservers   map[string]bool // the system's, whose queries the check recorded
+	lookups       map[string][]string
 	// recordedUDP is how many UDP queries the check's DNS recorder got
 	// (Linux; nil elsewhere). Every UDP packet to the system's nameservers
 	// should have reached it; more packets than that went around it.
@@ -256,6 +259,12 @@ func classify(flows []flow, p policy) (list, allowed []string, counted, tunnel i
 			// The remote control (on in Settings) answering a phone.
 		case internal(f):
 			// Between the app's own processes.
+		case p.tailscalePort != 0 && f.proto == "tcp" && f.dport == p.tailscalePort &&
+			net.ParseIP(f.dst).IsLoopback() && strings.HasPrefix(f.who, "Tailscale PID "):
+			// Tailscale's command-line tool, which the app runs to find this
+			// computer's Tailscale address and who a device is, asking
+			// Tailscale's service here. Only that tool: the app itself, or
+			// anything else it starts, has no business there.
 		case p.local[f.dst] || net.ParseIP(f.dst).IsLoopback():
 			// Anything else on this computer: a system proxy or DNS forwarder
 			// listening there would pass traffic on outside the tunnel.

@@ -56,8 +56,9 @@ package main
 //
 // Allowed otherwise as on Linux (see classify): this computer except DNS,
 // UDP to the VPN server, the user's local search server, the search proxy
-// answering Prowlarr, and the remote control's replies to the home network
-// or Tailscale.
+// answering Prowlarr, the remote control's replies to the home network or
+// Tailscale, and Tailscale's command-line tool (which the app runs) asking
+// Tailscale's own service on this computer.
 
 import (
 	"bufio"
@@ -389,6 +390,7 @@ func runDarwin(secs int, selftest, app bool, exe, endpointFlag, childWarp string
 	pol := policy{local: local, endpoints: endpoints, remotePort: remotePort, remoteTailscale: remoteTailscale, engineRun: !app,
 		lookups: watchedLookups(reqs, watched, ownPID, root, windows, learned, res.answersByName())}
 	pol.servers, pol.listen = appLocalServices()
+	pol.tailscalePort = tailscaleServicePort()
 	if selftest {
 		res.showPlanted(watched)
 		if nsPID == 0 || !clientLogged(reqs, nsPID) {
@@ -500,6 +502,22 @@ func clientName(r *pktapResult, pid int) string {
 	}
 	clientNames[pid] = pidName(pid)
 	return clientNames[pid]
+}
+
+// tailscaleServicePort is the local port Tailscale's service answers its
+// command-line tool on, from where Tailscale records it for that tool: a
+// link in a folder only root can write to, pointing at the port number.
+// 0 if there's none.
+func tailscaleServicePort() int {
+	s, err := os.Readlink("/Library/Tailscale/ipnport")
+	if err != nil {
+		return 0
+	}
+	port, err := strconv.Atoi(s)
+	if err != nil || port < 1 || port > 65535 {
+		return 0
+	}
+	return port
 }
 
 func pidName(pid int) string {
