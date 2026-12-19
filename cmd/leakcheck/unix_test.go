@@ -93,3 +93,27 @@ func TestClassifyBetweenOwnProcesses(t *testing.T) {
 		t.Errorf("with replies credited by connection: leaks %q, want the system proxy among them", list)
 	}
 }
+
+// macOS: Tailscale's command-line tool may ask Tailscale's service on this
+// computer. Another process on that port, or the tool going anywhere else,
+// is still reported.
+func TestClassifyTailscaleTool(t *testing.T) {
+	pol := policy{local: map[string]bool{"192.168.4.20": true}, endpoints: map[string]bool{"1.2.3.4:51820": true}, tailscalePort: 49183}
+	ok := flow{proto: "tcp", src: "127.0.0.1", dst: "127.0.0.1", sport: 63644, dport: 49183, packets: 7, who: "Tailscale PID 52885"}
+	if list, _, _, _ := classify([]flow{ok}, pol); len(list) != 0 {
+		t.Errorf("Tailscale's tool asking its service was reported: %q", list)
+	}
+	for name, change := range map[string]func(*flow, *policy){
+		"the app itself":      func(f *flow, _ *policy) { f.who = "SharkBiteTorrent PID 52644" },
+		"another local port":  func(f *flow, _ *policy) { f.dport = 8118 },
+		"off this computer":   func(f *flow, _ *policy) { f.dst = "203.0.113.9" },
+		"UDP":                 func(f *flow, _ *policy) { f.proto = "udp" },
+		"service not located": func(_ *flow, p *policy) { p.tailscalePort = 0 },
+	} {
+		f, p := ok, pol
+		change(&f, &p)
+		if list, _, _, _ := classify([]flow{f}, p); len(list) != 1 {
+			t.Errorf("%s: reported %q, want one leak", name, list)
+		}
+	}
+}

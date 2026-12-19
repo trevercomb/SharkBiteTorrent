@@ -58,7 +58,7 @@ func TestVersionPattern(t *testing.T) {
 }
 
 func TestVerifyChecksum(t *testing.T) {
-	pub, priv, err := minisign.GenerateKey(rand.Reader)
+	pub, priv, err := minisign.GenerateEdDSAKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestVerifyChecksum(t *testing.T) {
 		t.Error("tampered checksums accepted")
 	}
 	// Signed by someone else.
-	_, other, _ := minisign.GenerateKey(rand.Reader)
+	_, other, _ := minisign.GenerateEdDSAKey(rand.Reader)
 	if _, err := verifyChecksum(pub, sums, minisign.SignWithComments(other, sums, "SharkBiteTorrent v0.3.0", ""), "v0.3.0", installerAsset); err == nil {
 		t.Error("signature from another key accepted")
 	}

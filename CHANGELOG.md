@@ -22,7 +22,8 @@ What changed in each release of Shark BiteTorrent. The release notes on GitHub a
 - macOS: ClamAV installed with its own installer from clamav.net (in `/usr/local/clamav`) wasn't found, so finished downloads weren't scanned. [How to finish that install](docs/clamav.md).
 - A VPN connection that died while the app was open (seen with Private Internet Access after some hours: "⚠ check failed", and nothing moving) stayed dead until the app was restarted. The app now reconnects by itself after 3 failed checks in a row (about 3 minutes), and "check failed" has a **Retry** button to reconnect right away. Downloads pick up where they left off.
 - Updated the WebRTC encryption library (pion/dtls 3.1.14) for several security advisories, two of them critical. The app turns WebRTC off, so it was never exposed, but the code was in the app.
-- Built with Go 1.27.4, which fixes a crash in Go's web server code (GO-2026-6859). The app doesn't run a web server that other machines can reach, so this is precautionary.
+- A malformed message from anyone on the DHT (the network torrents find peers through) could crash the app (fixed in the DHT library, v2.25.0).
+- Built with Go 1.27.5, which fixes a crash in Go's web server code (GO-2026-6859) and excessive CPU use in its HTTP/2 code (GO-2026-7052). Both are precautionary: the app isn't known to be exposed to either.
 
 ## [0.2.42] - 2026-11-07
 
