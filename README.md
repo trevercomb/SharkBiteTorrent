@@ -154,7 +154,7 @@ All platforms need:
 - **Node.js 22+** (with npm): <https://nodejs.org/>
 - **Wails CLI v2.17**:
   ```sh
-  go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+  go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.3
   ```
   Make sure `$(go env GOPATH)/bin` is on your `PATH`, then check your setup with `wails doctor`.
 
