@@ -9,6 +9,7 @@ What changed in each release of Shark BiteTorrent. The release notes on GitHub a
 
 ### Fixed
 - When a finished piece couldn't be saved (a full drive, say), a download could stay just short of done without saying why. It now tries again, and if the drive keeps refusing, pauses and shows the reason; **Resume** tries again.
+- Resuming a torrent that was paused while its pieces were being checked or saved could, rarely, crash the app.
 
 ## [0.2.43] - 2026-12-19
 

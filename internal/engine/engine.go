@@ -538,7 +538,7 @@ func (e *Engine) Add(o AddOptions) (string, error) {
 				t.DisallowDataDownload()
 				t.DisallowDataUpload()
 			default:
-				t.AllowDataDownload()
+				e.allowDownloadLocked(en)
 			}
 			e.mu.Unlock()
 			if blocked {
@@ -578,6 +578,15 @@ func (e *Engine) applyPriorities(en *entry) {
 			f.SetPriority(torrent.PiecePriorityNormal)
 		}
 	}
+	for i, prio := range endPriorities(files, skipped, firstLast) {
+		en.t.Piece(i).SetPriority(prio)
+	}
+}
+
+// endPriorities is the priority of each file's first and last piece, by piece
+// (the only pieces the app gives one of their own).
+func endPriorities(files []*torrent.File, skipped map[int]bool, firstLast bool) map[int]torrent.PiecePriority {
+	ends := map[int]torrent.PiecePriority{}
 	// The ends of skipped files first, so a piece a wanted file shares with
 	// a skipped neighbour keeps the wanted file's setting.
 	for _, wanted := range []bool{false, true} {
@@ -589,10 +598,28 @@ func (e *Engine) applyPriorities(en *entry) {
 			if firstLast && wanted {
 				prio = torrent.PiecePriorityNext
 			}
-			en.t.Piece(f.BeginPieceIndex()).SetPriority(prio)
-			en.t.Piece(f.EndPieceIndex() - 1).SetPriority(prio)
+			ends[f.BeginPieceIndex()], ends[f.EndPieceIndex()-1] = prio, prio
 		}
 	}
+	return ends
+}
+
+// allowDownloadLocked turns downloading on. Always use it, not the library's
+// AllowDataDownload alone: a piece that was checked or saved while downloading
+// was off can be gone from the library's request order but still on its list
+// of wanted pieces, and AllowDataDownload, which puts pieces back one at a
+// time, may compare the two halfway and panic (torrent v1.64.0 to v1.66.1).
+// Setting a piece's priority while downloading is still off takes it off both,
+// and nothing puts it back on either until downloading is on.
+// e.mu must be held.
+func (e *Engine) allowDownloadLocked(en *entry) {
+	if en.t.Info() != nil {
+		ends := endPriorities(en.t.Files(), en.skipped, en.firstLast)
+		for i := range en.t.NumPieces() {
+			en.t.Piece(i).SetPriority(ends[i]) // the one it has: None unless it's an end
+		}
+	}
+	en.t.AllowDataDownload()
 }
 
 func (e *Engine) find(hash string) (*entry, error) {
@@ -710,7 +737,7 @@ func (e *Engine) resumeLocked(en *entry) {
 	en.paused, en.held, en.writeErr = false, false, nil
 	en.storage.retrySaves()
 	if en.inspected { // before that, the check turns downloading on (see Add)
-		en.t.AllowDataDownload()
+		e.allowDownloadLocked(en)
 	}
 	en.t.AllowDataUpload()
 	e.findPeers(en)
@@ -806,7 +833,7 @@ func (e *Engine) waitForFolder(en *entry, recheckAfter bool) {
 	resume := err == nil && !en.paused && !en.removing
 	if resume {
 		if en.inspected {
-			en.t.AllowDataDownload()
+			e.allowDownloadLocked(en)
 		}
 		en.t.AllowDataUpload()
 		e.findPeers(en)
