@@ -2,6 +2,14 @@
 
 What changed in each release of Shark BiteTorrent. The release notes on GitHub are taken from this file, so every release's section should say what users will notice.
 
+## [Unreleased]
+
+### Changed
+- The torrent engine is upstream's release v1.66.1: badly formed torrents of the newer kind (BitTorrent v2) can no longer crash the app or use up its memory, and other people's downloads from you no longer wait on your own download speed limit.
+
+### Fixed
+- When a finished piece couldn't be saved (a full drive, say), a download could stay just short of done without saying why. It now tries again, and if the drive keeps refusing, pauses and shows the reason; **Resume** tries again.
+
 ## [0.2.43] - 2026-12-19
 
 ### Added

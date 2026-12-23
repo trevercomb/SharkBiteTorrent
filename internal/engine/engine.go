@@ -513,28 +513,7 @@ func (e *Engine) Add(o AddOptions) (string, error) {
 		e.mu.Unlock()
 		return "", err
 	}
-	// A finished piece that couldn't be saved still counts as finished for
-	// the library (it ignores MarkComplete's error): re-checked from the
-	// drive, so it's dropped and downloaded again if it isn't there.
-	st.mu.Lock()
-	st.onMarkFailed = func(idx int) { go t.Piece(idx).VerifyData() }
-	st.mu.Unlock()
-	// Writing failed: the library would quietly stop downloading. Its drive
-	// going away waits for it; anything else (a full disk, a file that
-	// isn't ours) pauses it with the reason.
-	t.SetOnWriteChunkError(func(werr error) {
-		if st.checkGone() {
-			e.waitForFolder(en, false)
-			return
-		}
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		if en.writeErr == nil {
-			en.writeErr, en.paused = werr, true
-			t.DisallowDataDownload()
-			t.DisallowDataUpload()
-		}
-	})
+	e.watchWrites(en)
 	if o.Paused {
 		t.DisallowDataUpload()
 	}
@@ -690,8 +669,46 @@ func (e *Engine) ResumeAccepting(hash string, shown int) (accepted bool, err err
 	return accepted, nil
 }
 
+// watchWrites handles a torrent's data not reaching its drive.
+func (e *Engine) watchWrites(en *entry) {
+	// A finished piece that couldn't be saved is re-checked from the drive (the
+	// library may count it finished), so it's dropped and downloaded again if
+	// it isn't there; after a few failures the torrent stops (see markFailed).
+	en.storage.mu.Lock()
+	en.storage.onMarkFailed = func(idx int, err error, giveUp bool) {
+		// Not here: this can be inside the library's own call to the storage.
+		go func() {
+			if giveUp {
+				e.writeFailed(en, err)
+			}
+			en.t.Piece(idx).VerifyData()
+		}()
+	}
+	en.storage.mu.Unlock()
+	// Writing failed: the library would quietly stop downloading.
+	en.t.SetOnWriteChunkError(func(err error) { e.writeFailed(en, err) })
+}
+
+// writeFailed stops a torrent whose data can't be written. Its drive going
+// away waits for it; anything else (a full disk, a file that isn't ours)
+// pauses it with the reason.
+func (e *Engine) writeFailed(en *entry, err error) {
+	if en.storage.checkGone() {
+		e.waitForFolder(en, false)
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if en.writeErr == nil {
+		en.writeErr, en.paused = err, true
+		en.t.DisallowDataDownload()
+		en.t.DisallowDataUpload()
+	}
+}
+
 func (e *Engine) resumeLocked(en *entry) {
 	en.paused, en.held, en.writeErr = false, false, nil
+	en.storage.retrySaves()
 	if en.inspected { // before that, the check turns downloading on (see Add)
 		en.t.AllowDataDownload()
 	}
@@ -781,6 +798,7 @@ func (e *Engine) waitForFolder(en *entry, recheckAfter bool) {
 		}
 	}
 	err := en.storage.reclaim()
+	en.storage.retrySaves()
 	e.mu.Lock()
 	en.waiting = false
 	// Turned on under the lock, so a Pause or a hold meanwhile wins; and

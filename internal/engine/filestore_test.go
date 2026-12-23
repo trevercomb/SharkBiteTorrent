@@ -458,7 +458,7 @@ func TestFailedEvictionNotComplete(t *testing.T) {
 	})
 	var again []int
 	st.mu.Lock()
-	st.onMarkFailed = func(i int) { again = append(again, i) }
+	st.onMarkFailed = func(i int, _ error, _ bool) { again = append(again, i) }
 	st.mu.Unlock()
 	write(0)
 	write(1)

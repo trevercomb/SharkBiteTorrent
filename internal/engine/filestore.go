@@ -62,10 +62,14 @@ type fileStore struct {
 	ih      metainfo.Hash // the torrent's, once it's being opened
 	mount   string        // the mount point its record noted (see folderAway)
 	// onMarkFailed: set by the engine, called when a finished piece couldn't
-	// be saved (see markFailed).
-	onMarkFailed func(idx int)
-	ft           *fileTorrent // the torrent's storage, once opened
-	removed      bool         // being removed: don't write out buffered pieces on close
+	// be saved (see markFailed), with why, and whether to give up.
+	onMarkFailed func(idx int, err error, giveUp bool)
+	// saveFails counts each piece's failed saves since it was last saved;
+	// failsInRow those of all pieces since any was (see markFailed).
+	saveFails  map[int]int
+	failsInRow int
+	ft         *fileTorrent // the torrent's storage, once opened
+	removed    bool         // being removed: don't write out buffered pieces on close
 }
 
 // dropping tells the store its torrent is being removed, before it's closed.
@@ -317,7 +321,7 @@ func (s *fileStore) OpenTorrent(_ context.Context, info *metainfo.Info, ih metai
 	}
 	ft.freed = sync.NewCond(&ft.mu)
 	ft.flushed = sync.NewCond(&ft.mu)
-	ft.flushing, ft.flushFailed = map[int][]*pieceBuf{}, map[int]bool{}
+	ft.flushing, ft.flushFailed = map[int][]*pieceBuf{}, map[int]error{}
 	ft.write = (*os.File).WriteAt
 	s.mu.Lock()
 	s.ft = ft
@@ -385,11 +389,11 @@ type fileTorrent struct {
 	// flushing: buffers pushed out of memory and not yet written, oldest
 	// first, by piece index (see WriteAt). They're read from memory until
 	// then, and MarkComplete waits for them. flushed is signalled as each is
-	// done. flushFailed: pieces with one that couldn't be written; they
-	// aren't complete, even if their check passed (from memory, meanwhile).
+	// done. flushFailed: pieces with one that couldn't be written, and why;
+	// they aren't complete, even if their check passed (from memory, meanwhile).
 	flushing    map[int][]*pieceBuf
 	flushed     *sync.Cond
-	flushFailed map[int]bool
+	flushFailed map[int]error
 	// write writes to an open file: (*os.File).WriteAt, but for tests.
 	write func(f *os.File, b []byte, off int64) (int, error)
 	// How fast the drive takes data (see bufferCap): bytes written, and the
@@ -1087,7 +1091,7 @@ func (t *fileTorrent) flushEvicted(idx int, buf *pieceBuf) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err != nil && !buf.dropped {
-		t.flushFailed[idx] = true // see MarkComplete
+		t.flushFailed[idx] = err // see MarkComplete
 	}
 	if t.flushing[idx] = t.flushing[idx][1:]; len(t.flushing[idx]) == 0 {
 		delete(t.flushing, idx)
@@ -1180,7 +1184,7 @@ func (t *fileTorrent) syncPending() {
 	}()
 
 	inFiles := map[int][]int{}
-	synced := map[int]bool{}
+	syncErrs := map[int]error{} // by file; nil: synced
 	for _, idx := range pieces {
 		piece := t.info.Piece(idx)
 		for i, e := range t.index.LocateIter(segments.Extent{Start: piece.Offset(), Length: piece.Length()}) {
@@ -1188,9 +1192,9 @@ func (t *fileTorrent) syncPending() {
 				continue
 			}
 			inFiles[idx] = append(inFiles[idx], i)
-			if _, done := synced[i]; !done {
+			if _, done := syncErrs[i]; !done {
 				start := time.Now()
-				synced[i] = t.syncFile(i) == nil
+				syncErrs[i] = t.syncFile(i)
 				t.noteIO(0, time.Since(start))
 			}
 		}
@@ -1200,7 +1204,8 @@ func (t *fileTorrent) syncPending() {
 	t.store.mu.Unlock()
 
 	var done []metainfo.PieceKey
-	var bad []int
+	var saved []int
+	bad := map[int]error{}
 	t.mu.Lock()
 	t.updateDrain() // this batch's writes and syncs
 pieces:
@@ -1209,11 +1214,12 @@ pieces:
 			continue // checked again meanwhile, and failed (MarkNotComplete)
 		}
 		for _, i := range inFiles[idx] {
-			if !synced[i] {
-				bad = append(bad, idx)
+			if err := syncErrs[i]; err != nil {
+				bad[idx] = err
 				continue pieces
 			}
 		}
+		saved = append(saved, idx)
 		done = append(done, metainfo.PieceKey{InfoHash: t.ih, Index: idx})
 	}
 	if !removed {
@@ -1223,8 +1229,9 @@ pieces:
 	}
 	t.syncing = nil
 	t.mu.Unlock()
-	for _, idx := range bad {
-		t.store.markFailed(idx)
+	t.store.markSaved(saved)
+	for idx, err := range bad {
+		t.store.markFailed(idx, err)
 	}
 }
 
@@ -1279,16 +1286,19 @@ func (p *filePiece) MarkComplete() error {
 		delete(p.t.bufs, idx)
 		p.t.buffered -= int64(len(buf.data))
 	}
-	lost := p.t.flushFailed[idx] && (buf == nil || !covered(0, len(buf.data), buf))
+	lost := p.t.flushFailed[idx]
+	if buf != nil && covered(0, len(buf.data), buf) {
+		lost = nil // all of it is still here to write
+	}
 	delete(p.t.flushFailed, idx)
 	p.t.mu.Unlock()
-	if lost {
-		p.t.store.markFailed(idx)
-		return errors.New("part of the piece couldn't be written")
+	if lost != nil {
+		p.t.store.markFailed(idx, lost)
+		return fmt.Errorf("part of the piece couldn't be written: %w", lost)
 	}
 	if buf != nil {
 		if err := p.flushAt(idx, buf); err != nil {
-			p.t.store.markFailed(idx)
+			p.t.store.markFailed(idx, err)
 			return err
 		}
 	}
@@ -1473,14 +1483,52 @@ func (s *fileStore) clearReadFailed() {
 	}
 }
 
-// markFailed reports a piece whose data couldn't be saved: the library
-// counts it finished anyway (it ignores MarkComplete's error), so the
-// engine has it checked again (see onMarkFailed).
-func (s *fileStore) markFailed(idx int) {
+// A piece is downloaded again after its save failed. With a drive that keeps
+// refusing (a full one), that would go on forever, as fast as the connection
+// allows: nothing else stops it, since the library only reports failed writes
+// of incoming data, which goes to memory first. So the engine is told to give
+// up once one piece has failed maxSaveTries times, or maxFailsInRow saves have
+// failed with none working in between (a full drive fails every piece once).
+const (
+	maxSaveTries  = 3
+	maxFailsInRow = 10
+)
+
+// markFailed reports a piece whose data couldn't be saved. The library may
+// count it finished (after a failed sync), so the engine has it checked again
+// (see onMarkFailed).
+func (s *fileStore) markFailed(idx int, err error) {
 	s.mu.Lock()
+	if s.saveFails == nil {
+		s.saveFails = map[int]int{}
+	}
+	s.saveFails[idx]++
+	s.failsInRow++
+	giveUp := s.saveFails[idx] >= maxSaveTries || s.failsInRow >= maxFailsInRow
 	f := s.onMarkFailed
 	s.mu.Unlock()
 	if f != nil {
-		f(idx)
+		f(idx, err, giveUp)
 	}
+}
+
+// markSaved notes pieces that are on the drive.
+func (s *fileStore) markSaved(pieces []int) {
+	if len(pieces) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failsInRow = 0
+	for _, idx := range pieces {
+		delete(s.saveFails, idx)
+	}
+}
+
+// retrySaves forgets earlier failed saves: the user pressed Resume, or the
+// drive is back.
+func (s *fileStore) retrySaves() {
+	s.mu.Lock()
+	s.saveFails, s.failsInRow = nil, 0
+	s.mu.Unlock()
 }
